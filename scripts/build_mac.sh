@@ -78,7 +78,7 @@ cat > "$APP_DIR/Contents/Info.plist" << EOF
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
     <key>LSUIElement</key>
-    <false/>
+    <true/>
     <key>SUFeedURL</key>
     <string>https://github.com/tranvuongquocdat/SideScreen/releases/latest/download/appcast.xml</string>
     <key>SUPublicEDKey</key>

@@ -344,7 +344,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
 
         if let button = statusItem?.button {
-            button.image = NSImage(systemSymbolName: "display.2", accessibilityDescription: "Side Screen")
+            button.toolTip = "SideScreen Plus"
+            button.image = NSImage(systemSymbolName: "display.2", accessibilityDescription: "SideScreen Plus")
+            if button.image == nil { button.title = "SideScreen Plus" }
         }
 
         // Items are rebuilt on every open (menuNeedsUpdate) so the menu always
@@ -400,8 +402,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc func showSettings() {
-        settingsWindow?.showWindow(nil)
         NSApp.activate(ignoringOtherApps: true)
+        settingsWindow?.showWindow(nil)
+        settingsWindow?.window?.makeKeyAndOrderFront(nil)
     }
 
     func checkPermissions() async {
@@ -1665,6 +1668,8 @@ extension AppDelegate: NSMenuDelegate {
         menu.addItem(settingsItem)
 
         menu.addItem(.separator())
-        menu.addItem(NSMenuItem(title: "Quit Side Screen", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+        let quit = NSMenuItem(title: "Quit SideScreen Plus", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        quit.target = NSApp
+        menu.addItem(quit)
     }
 }
