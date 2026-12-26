@@ -589,6 +589,13 @@ struct SettingsView: View {
         // Display Configuration
         FrostedGroupBox(title: "Resolution & Orientation", icon: "slider.horizontal.3") {
             VStack(alignment: .leading, spacing: 16) {
+                Toggle("Share main desktop / 共用主屏", isOn: $settings.sharedDesktop)
+                    .disabled(settings.isRunning)
+                if settings.sharedDesktop {
+                    Text("平板连接时尝试匹配下方尺寸，断开后恢复。无合适模式时保留原尺寸。停止服务后可改用扩展屏。")
+                        .font(.caption)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 // Resolution
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
@@ -1164,6 +1171,13 @@ struct SettingsView: View {
                         .labelsHidden()
                 }
 
+                Toggle("Tablet keyboard", isOn: $settings.keyboardEnabled)
+                Toggle("Three / four finger gestures", isOn: $settings.gesturesEnabled)
+                Toggle("Stylus", isOn: $settings.penEnabled)
+                Toggle("Pen pressure", isOn: $settings.penPressureEnabled)
+                    .disabled(!settings.penEnabled)
+                Text("Reconnect the tablet after changing input options.")
+                    .font(.caption)
                 if !settings.touchEnabled {
                     Text("Touch input is disabled — tablet is display-only")
                         .font(.system(size: 10))
@@ -1718,6 +1732,9 @@ class DisplaySettings: ObservableObject {
     private let defaults = UserDefaults.standard
     private let keyPrefix = "SideScreen_"
 
+    @Published var sharedDesktop: Bool {
+        didSet { save("sharedDesktop", sharedDesktop) }
+    }
     @Published var resolution: String {
         didSet { save("resolution", resolution) }
     }
@@ -1760,6 +1777,18 @@ class DisplaySettings: ObservableObject {
     @Published var touchEnabled: Bool {
         didSet { save("touchEnabled", touchEnabled) }
     }
+    @Published var keyboardEnabled: Bool {
+        didSet { save("keyboardEnabled", keyboardEnabled) }
+    }
+    @Published var gesturesEnabled: Bool {
+        didSet { save("gesturesEnabled", gesturesEnabled) }
+    }
+    @Published var penEnabled: Bool {
+        didSet { save("penEnabled", penEnabled) }
+    }
+    @Published var penPressureEnabled: Bool {
+        didSet { save("penPressureEnabled", penPressureEnabled) }
+    }
     @Published var connectionMode: ConnectionMode {
         didSet { save("connectionMode", connectionMode.rawValue) }
     }
@@ -1800,7 +1829,8 @@ class DisplaySettings: ObservableObject {
     var onToggleServer: (() -> Void)?
 
     init() {
-        self.resolution = defaults.string(forKey: keyPrefix + "resolution") ?? "1920x1200"
+        sharedDesktop = defaults.object(forKey: keyPrefix + "sharedDesktop") as? Bool ?? true
+        self.resolution = defaults.string(forKey: keyPrefix + "resolution") ?? "1524x1016"
         self.refreshRate = defaults.object(forKey: keyPrefix + "refreshRate") as? Int ?? 60  // Default: 60 — balanced for most tablets. 120 may saturate high-res panel pipelines.
         self.hiDPI = defaults.bool(forKey: keyPrefix + "hiDPI")
         self.bitrate = defaults.object(forKey: keyPrefix + "bitrate") as? Int ?? 1000  // Default: 1000 Mbps
@@ -1816,6 +1846,10 @@ class DisplaySettings: ObservableObject {
         self.customWidth = defaults.object(forKey: keyPrefix + "customWidth") as? Int ?? 1920
         self.customHeight = defaults.object(forKey: keyPrefix + "customHeight") as? Int ?? 1200
         self.touchEnabled = defaults.object(forKey: keyPrefix + "touchEnabled") as? Bool ?? true
+        keyboardEnabled = defaults.object(forKey: keyPrefix + "keyboardEnabled") as? Bool ?? true
+        gesturesEnabled = defaults.object(forKey: keyPrefix + "gesturesEnabled") as? Bool ?? true
+        penEnabled = defaults.object(forKey: keyPrefix + "penEnabled") as? Bool ?? true
+        penPressureEnabled = defaults.object(forKey: keyPrefix + "penPressureEnabled") as? Bool ?? true
         let modeRaw = defaults.string(forKey: keyPrefix + "connectionMode") ?? ConnectionMode.usb.rawValue
         self.connectionMode = ConnectionMode(rawValue: modeRaw) ?? .usb
         self.autoStartStreamingOnLaunch = defaults.object(forKey: keyPrefix + "autoStartStreamingOnLaunch") as? Bool ?? false

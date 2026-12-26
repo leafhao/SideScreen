@@ -18,6 +18,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
 import android.provider.Settings
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.Surface
 import android.view.SurfaceHolder
@@ -42,6 +43,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import java.net.InetSocketAddress
 import java.net.Socket
+import kotlin.math.abs
 
 private fun mainDiag(msg: String) = DiagLog.log("MA", msg)
 
@@ -98,6 +100,12 @@ class MainActivity : AppCompatActivity() {
 
     /** True while video is on screen — a real session or the demo. Drives the streaming chrome. */
     private val isStreamingUi get() = isConnected || demoActive
+    // 3+ finger swipe detection (Spaces / Mission Control gestures)
+    private var swipeStartX = 0f
+    private var swipeStartY = 0f
+    private var swipeTracking = false
+    private var swipeFired = false
+    private val swipeThresholdPx by lazy { SWIPE_THRESHOLD_DP * resources.displayMetrics.density }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -392,6 +400,18 @@ class MainActivity : AppCompatActivity() {
             if (demoActive) showDemoTouchHint(event) else handleTouch(view, event)
             true
         }
+
+        val hover = View.OnHoverListener { v, e ->
+            val penOn = (streamClient?.serverFeatures ?: 0) and ProtocolFeatures.PEN != 0
+            if (penOn && e.getToolType(0) == MotionEvent.TOOL_TYPE_STYLUS) {
+                handlePen(v, e, hovering = true)
+                true
+            } else {
+                false
+            }
+        }
+        binding.surfaceView.setOnHoverListener(hover)
+        binding.textureView.setOnHoverListener(hover)
     }
 
     private fun setupUI() {
@@ -534,9 +554,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setSurfaceAspect(ratio: String?) {
-        val params = binding.surfaceView.layoutParams as ConstraintLayout.LayoutParams
-        params.dimensionRatio = ratio
-        binding.surfaceView.layoutParams = params
+        for (view in listOf(binding.surfaceView, binding.textureView)) {
+            val params = view.layoutParams as ConstraintLayout.LayoutParams
+            params.dimensionRatio = ratio
+            view.layoutParams = params
+        }
     }
 
     /** Plays the bundled recording of a real Mac + phone session, looping, full screen. */
@@ -1317,6 +1339,7 @@ class MainActivity : AppCompatActivity() {
             displayFlipVertical = flipVertical
             runOnUiThread {
                 updateResolutionOverlay()
+                setSurfaceAspect("$width:$height")
                 applyRotation(rotation, flipHorizontal, flipVertical)
                 initializeDecoderForCurrentSurface()
             }
@@ -1588,6 +1611,7 @@ class MainActivity : AppCompatActivity() {
 
                     runOnUiThread {
                         updateResolutionOverlay()
+                        setSurfaceAspect("$width:$height")
                         applyRotation(rotation, flipHorizontal, flipVertical)
                         initializeDecoderForCurrentSurface()
                     }
@@ -1691,6 +1715,36 @@ class MainActivity : AppCompatActivity() {
         view: View,
         event: MotionEvent,
     ) {
+        // S Pen events are precise pointer input, not finger touch. Intercept when the
+        // host supports pen; otherwise fall through (a stylus then acts as a finger).
+        val penOn = (streamClient?.serverFeatures ?: 0) and ProtocolFeatures.PEN != 0
+        if (penOn && event.getToolType(0) == MotionEvent.TOOL_TYPE_STYLUS) {
+            handlePen(view, event, hovering = false)
+            return
+        }
+
+        // 3+ finger events drive swipe gestures (Spaces / Mission Control), not raw touch.
+        // Only intercept when the host supports gestures; otherwise fall through to
+        // today's behavior (backward-compatible).
+        val gesturesOn = (streamClient?.serverFeatures ?: 0) and ProtocolFeatures.GESTURES != 0
+        if (gesturesOn && event.pointerCount >= 3) {
+            if (!swipeTracking) {
+                // Fingers 1-2 landed before the 3rd and already opened a 1/2-finger
+                // touch on the Mac — close it so no scroll/pinch state lingers
+                // underneath the swipe.
+                streamClient?.sendTouch(
+                    event.getX(0) / view.width.toFloat(),
+                    event.getY(0) / view.height.toFloat(),
+                    2,
+                    2,
+                    event.getX(1) / view.width.toFloat(),
+                    event.getY(1) / view.height.toFloat(),
+                )
+            }
+            handleSwipe(event)
+            return
+        }
+
         val rawX = event.x / view.width.toFloat()
         val rawY = event.y / view.height.toFloat()
         val x = if (displayFlipHorizontal) 1f - rawX else rawX
@@ -1741,6 +1795,104 @@ class MainActivity : AppCompatActivity() {
                 streamClient?.sendTouch(x, y, 2, 1)
             }
         }
+    }
+
+    private fun handlePen(
+        view: View,
+        event: MotionEvent,
+        hovering: Boolean,
+    ) {
+        val rawX = event.x / view.width.toFloat()
+        val rawY = event.y / view.height.toFloat()
+        val x = if (displayFlipHorizontal) 1f - rawX else rawX
+        val y = if (displayFlipVertical) 1f - rawY else rawY
+        val pressure = event.pressure // 0..1 (may be ~1.0 on devices without pressure)
+        val barrel = (event.buttonState and MotionEvent.BUTTON_STYLUS_PRIMARY) != 0
+        var flags = 0
+        if (barrel) flags = flags or 0b01
+        if (hovering) flags = flags or 0b10
+        val action =
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> 0
+                MotionEvent.ACTION_MOVE, MotionEvent.ACTION_HOVER_MOVE -> 1
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> 2
+                else -> return
+            }
+        streamClient?.sendPen(action, flags, x, y, pressure)
+    }
+
+    private fun handleSwipe(event: MotionEvent) {
+        fun centroidX(): Float {
+            var sum = 0f
+            for (i in 0 until event.pointerCount) sum += event.getX(i)
+            return sum / event.pointerCount
+        }
+
+        fun centroidY(): Float {
+            var sum = 0f
+            for (i in 0 until event.pointerCount) sum += event.getY(i)
+            return sum / event.pointerCount
+        }
+        when (event.actionMasked) {
+            MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_DOWN -> {
+                swipeStartX = centroidX()
+                swipeStartY = centroidY()
+                swipeTracking = true
+                swipeFired = false
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (!swipeTracking) {
+                    // Defensive: baseline from the first 3-finger event we see, even
+                    // if the 3rd finger's POINTER_DOWN never reached this handler.
+                    swipeStartX = centroidX()
+                    swipeStartY = centroidY()
+                    swipeTracking = true
+                    swipeFired = false
+                    return
+                }
+                if (!swipeFired) {
+                    val dx = centroidX() - swipeStartX
+                    val dy = centroidY() - swipeStartY
+                    if (maxOf(abs(dx), abs(dy)) > swipeThresholdPx) {
+                        val direction =
+                            if (abs(dx) > abs(dy)) {
+                                if (dx < 0) 0 else 1 // Left / Right
+                            } else {
+                                if (dy < 0) 2 else 3 // Up / Down
+                            }
+                        streamClient?.sendGesture(1, direction)
+                        mainDiag("3-finger swipe fired: direction=$direction")
+                        swipeFired = true
+                    }
+                }
+            }
+            MotionEvent.ACTION_POINTER_UP, MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                swipeTracking = false
+                swipeFired = false
+            }
+        }
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        val client = streamClient
+        // Only forward when connected AND the host advertised keyboard support.
+        if (client != null &&
+            isConnected &&
+            (client.serverFeatures and ProtocolFeatures.KEYBOARD) != 0
+        ) {
+            val macKeyCode = KeyMap.toMacKeyCode(event.keyCode)
+            if (macKeyCode != null) {
+                val action =
+                    when (event.action) {
+                        KeyEvent.ACTION_DOWN -> 0
+                        KeyEvent.ACTION_UP -> 1
+                        else -> return super.dispatchKeyEvent(event) // ACTION_MULTIPLE etc.
+                    }
+                client.sendKey(action, macKeyCode)
+                return true // consume so the tablet UI doesn't also act on it
+            }
+        }
+        return super.dispatchKeyEvent(event)
     }
 
     private fun applyRotation(
@@ -1957,5 +2109,10 @@ class MainActivity : AppCompatActivity() {
                 // ignore
             }
         }
+    }
+
+    companion object {
+        // Minimum centroid movement (dp) before a 3+ finger touch is treated as a swipe.
+        private const val SWIPE_THRESHOLD_DP = 80f
     }
 }

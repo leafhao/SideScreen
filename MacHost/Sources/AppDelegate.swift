@@ -320,6 +320,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             .debounce(for: .milliseconds(300), scheduler: RunLoop.main)
             .sink { [weak self] _ in
                 self?.syncCurrentProfile()
+                if let self {
+                    self.streamingServer?.inputFeatures = self.inputFeatures
+                    if !self.settings.keyboardEnabled || !self.settings.touchEnabled { self.keyInjector.reset() }
+                }
             }
             .store(in: &cancellables)
     }
@@ -573,7 +577,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             // Create virtual display and run ADB setup in parallel
             let manager = VirtualDisplayManager()
             virtualDisplayManager = manager
-            try createVirtualDisplay(on: manager)
+            if settings.sharedDesktop {
+                try manager.useMainDesktop()
+            } else {
+                try createVirtualDisplay(on: manager)
+            }
 
             await MainActor.run {
                 settings.displayCreated = true
@@ -596,6 +604,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             // Setup server
             streamingServer = StreamingServer(port: settings.port)
             streamingServer?.touchEnabled = settings.touchEnabled
+            streamingServer?.inputFeatures = inputFeatures
             if settings.connectionMode == .wireless {
                 streamingServer?.expectedAuthToken = WirelessAuth.loadOrCreate()
                 configurePairingCode(on: streamingServer)
@@ -635,7 +644,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 // Whatever the codec negotiation settled on, this is what the
                 // stream's SPS will carry, so it is what the client must size
                 // its decoder for.
-                let desktop = self.settings.resolutionSize
+                let desktop = self.virtualDisplayManager?.logicalSize ?? self.settings.resolutionSize
                 self.streamingServer?.setDesktopSize(width: desktop.width, height: desktop.height)
                 self.streamingServer?.setDisplaySize(width: enc.width, height: enc.height, rotation: self.settings.rotation, flipHorizontal: self.settings.flipHorizontal, flipVertical: self.settings.flipVertical)
             }
@@ -647,6 +656,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 guard let self = self else { return }
                 Task { @MainActor in
                     self.settings.clientConnected = false
+                    self.virtualDisplayManager?.shared?.restore()
                     self.closeActiveProfile()
                     // Final lastConnected snapshot at the disconnect moment, then
                     // freeze (currentWirelessDevice = nil stops the rolling update
@@ -656,11 +666,24 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                         self.currentWirelessDevice = nil
                         self.settings.currentWirelessDevice = nil
                     }
+                    self.keyInjector.reset()
                 }
             }
 
             streamingServer?.onTouchEvent = { [weak self] x, y, action, pointerCount, x2, y2 in
                 self?.handleTouch(x: x, y: y, action: action, pointerCount: pointerCount, x2: x2, y2: y2)
+            }
+
+            streamingServer?.onKeyEvent = { [weak self] action, macKeyCode in
+                self?.handleKey(action: action, macKeyCode: macKeyCode)
+            }
+
+            streamingServer?.onGesture = { [weak self] kind, direction in
+                self?.handleGesture(kind: kind, direction: direction)
+            }
+
+            streamingServer?.onPenEvent = { [weak self] action, flags, x, y, pressure in
+                self?.handlePen(action: action, flags: flags, x: x, y: y, pressure: pressure)
             }
 
             streamingServer?.onStats = { [weak self] fps, mbps in
@@ -752,7 +775,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // selects its decoder from it, so a friendlier number here makes it
         // check capabilities against a resolution it will never receive. The
         // logical desktop travels separately, for display only.
-        let size = settings.resolutionSize
+        let size = manager.logicalSize ?? settings.resolutionSize
         let initialEncode = ScreenCapture.physicalSize(for: displayID)
         server?.setDesktopSize(width: size.width, height: size.height)
         server?.setDisplaySize(width: initialEncode.width, height: initialEncode.height, rotation: settings.rotation, flipHorizontal: settings.flipHorizontal, flipVertical: settings.flipVertical)
@@ -793,6 +816,19 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         activeProfileKey = key
         deviceProfileStore.save(DeviceProfile(id: key, name: displayName, lastConnected: Date(), settings: stored?.settings ?? current))
 
+        if let manager = virtualDisplayManager, let shared = manager.shared {
+            isSwitchingProfile = true
+            defer { isSwitchingProfile = false }
+            if let target = stored?.settings, target != current { settings.apply(target) }
+            let size = settings.resolutionSize
+            shared.adapt(width: size.width, height: size.height)
+            do { try await rebuildDisplay(for: server) }
+            catch {
+                debugLog("Shared capture failed: \(error)")
+                if streamingServer === server { stopServer() }
+            }
+            return
+        }
         guard let target = stored?.settings, target != current else {
             debugLog("Profile \(displayName): \(stored == nil ? "new tablet, starting from the last profile" : "matches, nothing to apply")")
             return
@@ -827,9 +863,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         screenCapture?.stopStreaming()
         screenCapture = nil
 
-        try createVirtualDisplay(on: manager)
-        try? await Task.sleep(nanoseconds: 500_000_000)
-        manager.restoreDisplayPosition()
+        if manager.shared == nil {
+            try createVirtualDisplay(on: manager)
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            manager.restoreDisplayPosition()
+        }
         let capture = try await makeCapture(for: manager)
         guard streamingServer === server else { return }
         screenCapture = capture
@@ -904,6 +942,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         streamingServer = nil
         virtualDisplayManager = nil
         currentWirelessDevice = nil
+        keyInjector.reset()
 
         settings.isRunning = false
         settings.displayCreated = false
@@ -924,6 +963,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: - Gesture Properties
 
     private let eventSource = CGEventSource(stateID: .hidSystemState)
+    private var inputFeatures: UInt8 {
+        (settings.keyboardEnabled ? ProtocolFeatures.keyboard : 0) |
+        (settings.gesturesEnabled ? ProtocolFeatures.gestures : 0) |
+        (settings.penEnabled ? ProtocolFeatures.pen : 0)
+    }
+
+    private let keyInjector = KeyInjector()
     private var accessibilityWarningShown = false
     private var gestureState: GestureState = .idle
     private var lastTouchTime: UInt64 = 0
@@ -985,6 +1031,126 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             handleTwoFingerTouch(p1: p1, p2: p2, action: action)
         } else {
             handleOneFingerTouch(at: p1, action: action)
+        }
+    }
+
+    // MARK: - Pen Entry Point
+
+    func handlePen(action: Int, flags: Int, x: Float, y: Float, pressure: Float) {
+        guard settings.penEnabled else { return }
+        guard AXIsProcessTrusted() else {
+            if !accessibilityWarningShown {
+                accessibilityWarningShown = true
+                print("⚠️  Accessibility not granted - pen ignored")
+                Task { @MainActor in self.settings.hasAccessibilityPermission = false }
+            }
+            return
+        }
+        guard let displayID = virtualDisplayManager?.displayID else { return }
+        let bounds = CGDisplayBounds(displayID)
+        let point = CGPoint(x: bounds.origin.x + CGFloat(x) * bounds.width,
+                            y: bounds.origin.y + CGFloat(y) * bounds.height)
+
+        let hovering = (flags & 0b10) != 0
+        let barrel = (flags & 0b01) != 0
+
+        if hovering {
+            moveCursor(to: point)
+            return
+        }
+        if barrel {
+            // Barrel button → right button (down/drag/up mirror the tip path).
+            switch action {
+            case 0: postMouse(.rightMouseDown, at: point, button: .right, pressure: nil)
+            case 1: postMouse(.rightMouseDragged, at: point, button: .right, pressure: nil)
+            case 2: postMouse(.rightMouseUp, at: point, button: .right, pressure: nil)
+            default: break
+            }
+            return
+        }
+        // Tip: precise left-button events, no InputPredictor smoothing.
+        let p = settings.penPressureEnabled ? Double(pressure) : nil
+        switch action {
+        case 0: postMouse(.leftMouseDown, at: point, button: .left, pressure: p)
+        case 1: postMouse(.leftMouseDragged, at: point, button: .left, pressure: p)
+        case 2: postMouse(.leftMouseUp, at: point, button: .left, pressure: nil)
+        default: break
+        }
+    }
+
+    /// Post a single mouse CGEvent, optionally carrying pen pressure (0..1) for
+    /// apps that read `mouseEventPressure`.
+    private func postMouse(_ type: CGEventType, at point: CGPoint, button: CGMouseButton, pressure: Double?) {
+        guard let event = CGEvent(mouseEventSource: eventSource, mouseType: type,
+                                  mouseCursorPosition: point, mouseButton: button) else { return }
+        if let pressure = pressure {
+            event.setDoubleValueField(.mouseEventPressure, value: max(0, min(1, pressure)))
+        }
+        if type == .leftMouseDown || type == .rightMouseDown {
+            event.setIntegerValueField(.mouseEventClickState, value: 1)
+        }
+        event.post(tap: .cghidEventTap)
+    }
+
+    // MARK: - Key Entry Point
+
+    func handleKey(action: Int, macKeyCode: Int) {
+        guard settings.keyboardEnabled else { return }
+        guard AXIsProcessTrusted() else {
+            if !accessibilityWarningShown {
+                accessibilityWarningShown = true
+                print("⚠️  Accessibility not granted - key ignored")
+                Task { @MainActor in self.settings.hasAccessibilityPermission = false }
+            }
+            return
+        }
+        keyInjector.handleKey(action: action, macKeyCode: macKeyCode)
+    }
+
+    // MARK: - Gesture Entry Point
+
+    func handleGesture(kind: Int, direction: Int) {
+        guard settings.gesturesEnabled else { return }
+        guard AXIsProcessTrusted() else {
+            if !accessibilityWarningShown {
+                accessibilityWarningShown = true
+                print("⚠️  Accessibility not granted - gesture ignored")
+                Task { @MainActor in self.settings.hasAccessibilityPermission = false }
+            }
+            return
+        }
+        guard kind == 1 else { return } // 1 = swipe
+        // Map swipe direction → macOS arrow keycode (Spaces / Mission Control).
+        let arrowKey: CGKeyCode
+        switch direction {
+        case 0: arrowKey = 123 // Left  → Ctrl+←  (previous Space)
+        case 1: arrowKey = 124 // Right → Ctrl+→  (next Space)
+        case 2: arrowKey = 126 // Up    → Ctrl+↑  (Mission Control)
+        case 3: arrowKey = 125 // Down  → Ctrl+↓  (App Exposé)
+        default: return
+        }
+        debugLog("Gesture: swipe direction=\(direction) → posting Ctrl+arrow(\(arrowKey))")
+        postControlChord(arrowKey)
+    }
+
+    private func postControlChord(_ key: CGKeyCode) {
+        // Mission Control / Spaces symbolic hotkeys are matched against the live
+        // modifier state and can miss zero-duration synthetic chords. Post a real
+        // Control press around the arrow key, with small gaps, like a human
+        // keystroke.
+        let control: CGKeyCode = 59 // kVK_Control
+        postKey(control, down: true, flags: .maskControl, afterMs: 0)
+        postKey(key, down: true, flags: .maskControl, afterMs: 30)
+        postKey(key, down: false, flags: .maskControl, afterMs: 60)
+        postKey(control, down: false, flags: [], afterMs: 90)
+    }
+
+    private func postKey(_ key: CGKeyCode, down: Bool, flags: CGEventFlags, afterMs: Int) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(afterMs)) { [weak self] in
+            guard let self = self else { return }
+            guard let event = CGEvent(keyboardEventSource: self.eventSource, virtualKey: key, keyDown: down) else { return }
+            event.flags = flags
+            event.post(tap: .cghidEventTap)
         }
     }
 

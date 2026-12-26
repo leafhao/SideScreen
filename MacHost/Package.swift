@@ -9,6 +9,7 @@ let sourcesPath = URL(fileURLWithPath: #filePath)
     .appendingPathComponent("Sources")
     .path
 
+let localBuild = ProcessInfo.processInfo.environment["SIDESCREEN_LOCAL"] == "1"
 let package = Package(
     name: "SideScreen",
     platforms: [
@@ -22,7 +23,7 @@ let package = Package(
             name: "SideScreen",
             targets: ["SideScreen"])
     ],
-    dependencies: [
+    dependencies: localBuild ? [] : [
         // Auto-update. The framework is copied into Contents/Frameworks by the
         // build scripts; the rpath below is what makes the binary find it there.
         .package(url: "https://github.com/sparkle-project/Sparkle", from: "2.10.1")
@@ -30,7 +31,7 @@ let package = Package(
     targets: [
         .executableTarget(
             name: "SideScreen",
-            dependencies: [
+            dependencies: localBuild ? [] : [
                 .product(name: "Sparkle", package: "Sparkle")
             ],
             path: "Sources",

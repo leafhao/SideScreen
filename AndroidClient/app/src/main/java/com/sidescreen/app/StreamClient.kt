@@ -477,6 +477,7 @@ class StreamClient(
 
     private fun advertiseDesktopGeometrySupport() {
         outputStream?.let { out ->
+            out.writeByte(ProtocolFeatures.HELLO)
             out.writeByte(MESSAGE_CLIENT_SUPPORTS_DESKTOP_GEOMETRY)
             out.flush()
             diagLog("Advertised desktop-geometry support")
@@ -583,7 +584,7 @@ class StreamClient(
                 while (isConnected) {
                     val type = input.readByte()
 
-                    when (type.toInt()) {
+                    when (type.toInt() and 255) {
                         MESSAGE_VIDEO_FRAME -> {
                             receiveVideoFrame(input, hasMetadata = false)
                         }
@@ -610,6 +611,10 @@ class StreamClient(
                             val sentTime = ByteBuffer.wrap(buf).order(ByteOrder.LITTLE_ENDIAN).long
                             val rtt = (System.nanoTime() - sentTime) / 1_000_000.0 // ms
                             onLatencyMeasured?.invoke(rtt)
+                        }
+
+                        ProtocolFeatures.REPLY -> {
+                            serverFeatures = input.readUnsignedByte() and ProtocolFeatures.SUPPORTED
                         }
 
                         MESSAGE_DESKTOP_GEOMETRY -> {
@@ -644,6 +649,90 @@ class StreamClient(
                 disconnect()
             }
         }
+
+    @Volatile
+    var serverFeatures = 0
+        private set
+
+    fun sendKey(
+        action: Int,
+        macKeyCode: Int,
+    ) {
+        if (!isConnected || serverFeatures and ProtocolFeatures.KEYBOARD == 0) return
+        val current = socket ?: return
+        touchScope.launch {
+            try {
+                if (socket !== current) return@launch
+                current.getOutputStream()?.let { out ->
+                    val buffer = ByteBuffer.allocate(4).order(ByteOrder.BIG_ENDIAN)
+                    buffer.put(MESSAGE_KEY.toByte())
+                    buffer.put(action.toByte())
+                    buffer.putShort(macKeyCode.toShort())
+                    out.write(buffer.array())
+                    out.flush()
+                }
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    /**
+     * Send a high-level gesture: [type 243][kind u8][i32 BE direction].
+     * kind 1 = swipe (direction 0..3).
+     */
+    fun sendGesture(
+        kind: Int,
+        direction: Int,
+    ) {
+        if (!isConnected || serverFeatures and ProtocolFeatures.GESTURES == 0) return
+        val current = socket ?: return
+        touchScope.launch {
+            try {
+                if (socket !== current) return@launch
+                current.getOutputStream()?.let { out ->
+                    val buffer = ByteBuffer.allocate(6).order(ByteOrder.BIG_ENDIAN)
+                    buffer.put(MESSAGE_GESTURE.toByte())
+                    buffer.put(kind.toByte())
+                    buffer.putInt(direction)
+                    out.write(buffer.array())
+                    out.flush()
+                }
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    /**
+     * Send an S Pen event: [type 244][action u8][flags u8][f32 x][f32 y][f32 pressure].
+     * action 0=down/1=move/2=up. flags bit0=barrel, bit1=hovering. LITTLE_ENDIAN (like touch).
+     */
+    fun sendPen(
+        action: Int,
+        flags: Int,
+        x: Float,
+        y: Float,
+        pressure: Float,
+    ) {
+        if (!isConnected || serverFeatures and ProtocolFeatures.PEN == 0) return
+        val current = socket ?: return
+        touchScope.launch {
+            try {
+                if (socket !== current) return@launch
+                current.getOutputStream()?.let { out ->
+                    val buffer = ByteBuffer.allocate(15).order(ByteOrder.LITTLE_ENDIAN)
+                    buffer.put(MESSAGE_PEN.toByte())
+                    buffer.put(action.toByte())
+                    buffer.put(flags.toByte())
+                    buffer.putFloat(x)
+                    buffer.putFloat(y)
+                    buffer.putFloat(pressure)
+                    out.write(buffer.array())
+                    out.flush()
+                }
+            } catch (_: Exception) {
+            }
+        }
+    }
 
     fun sendTouch(
         x: Float,
@@ -827,6 +916,7 @@ class StreamClient(
     }
 
     fun disconnect() {
+        serverFeatures = 0
         isConnected = false
         cleanup()
         onConnectionStatus?.invoke(false)
@@ -879,6 +969,9 @@ class StreamClient(
         private const val MESSAGE_CODEC_SELECTED = 10
         private const val MESSAGE_CLIENT_DECODER_LIMITS = 11
         private const val MESSAGE_CLIENT_SUPPORTS_DESKTOP_GEOMETRY = 12
+        private const val MESSAGE_KEY = 242
+        private const val MESSAGE_GESTURE = 243
+        private const val MESSAGE_PEN = 244
         private const val MESSAGE_DESKTOP_GEOMETRY = 13
         private const val MESSAGE_CLIENT_DECODER_LIMIT_TABLE = 14
         private const val MESSAGE_CLIENT_IDENTITY = 18 // 15–17 reserved

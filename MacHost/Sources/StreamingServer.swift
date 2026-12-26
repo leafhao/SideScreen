@@ -40,6 +40,9 @@ private enum WireMessage {
     /// BEFORE type 8, so the host knows which profile to apply before the
     /// display config goes out.
     static let clientIdentity: UInt8 = 18
+    static let key: UInt8 = 242
+    static let gesture: UInt8 = 243
+    static let pen: UInt8 = 244
 }
 
 private extension String {
@@ -176,6 +179,11 @@ class StreamingServer {
     private let port: UInt16
     private var listener: NWListener?
     private var connection: NWConnection?
+    var onKeyEvent: ((Int, Int) -> Void)?
+    var onGesture: ((Int, Int) -> Void)?
+    var onPenEvent: ((Int, Int, Float, Float, Float) -> Void)?
+    var inputFeatures: UInt8 = 0
+    private var enhancedInput = false
     var onClientConnected: (() -> Void)?
     var onClientDisconnected: (() -> Void)?
     /// Fired once per connection during protocol startup, BEFORE the display
@@ -383,6 +391,7 @@ class StreamingServer {
         clientDecodeLimits = nil
         clientDecodeLimitTable = nil
         clientSupportsDesktopGeometry = false
+        enhancedInput = false
         clientIdentity = nil
         handshakeDeviceName = nil
         startupPrepared = false
@@ -730,6 +739,52 @@ class StreamingServer {
     private func processInputBuffer(connection: NWConnection) {
         while let msgType = inputBuffer.first {
             switch msgType {
+            case ProtocolFeatures.hello:
+                consumeInputBytes(1)
+                guard !enhancedInput else { continue }
+                enhancedInput = true
+                connection.send(content: ProtocolFeatures.reply(touchEnabled ? inputFeatures : 0),
+                                completion: .contentProcessed { _ in })
+
+            case WireMessage.key:
+                // [type][action u8][u16 BE macKeyCode] = 4 bytes fixed. Wait for the
+                // whole packet so the multi-byte payload never desyncs the parser.
+                guard inputBuffer.count >= 4 else { return }
+                let action = Int(inputByte(at: 1))
+                let macKeyCode = (Int(inputByte(at: 2)) << 8) | Int(inputByte(at: 3))
+                consumeInputBytes(4)
+                guard enhancedInput, connectionReady, touchEnabled, action <= 1, macKeyCode <= 127 else { continue }
+                DispatchQueue.main.async {
+                    self.onKeyEvent?(action, macKeyCode)
+                }
+
+            case WireMessage.gesture:
+                // [type][kind u8][i32 BE direction] = 6 bytes fixed.
+                guard inputBuffer.count >= 6 else { return }
+                let kind = Int(inputByte(at: 1))
+                let direction = (Int(inputByte(at: 2)) << 24) | (Int(inputByte(at: 3)) << 16)
+                    | (Int(inputByte(at: 4)) << 8) | Int(inputByte(at: 5))
+                consumeInputBytes(6)
+                guard enhancedInput, connectionReady, touchEnabled, kind == 1, direction <= 3 else { continue }
+                DispatchQueue.main.async {
+                    self.onGesture?(kind, direction)
+                }
+
+            case WireMessage.pen:
+                // [type][action u8][flags u8][f32 LE x][f32 LE y][f32 LE pressure] = 15 bytes.
+                guard inputBuffer.count >= 15 else { return }
+                let message = Data(inputBuffer.prefix(15))
+                consumeInputBytes(15)
+                let action = Int(message[message.startIndex + 1])
+                let flags = Int(message[message.startIndex + 2])
+                let x = message.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 3, as: Float.self) }
+                let y = message.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 7, as: Float.self) }
+                let pressure = message.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 11, as: Float.self) }
+                guard enhancedInput, connectionReady, touchEnabled, action <= 2, flags <= 3, (0...1).contains(x), (0...1).contains(y), pressure.isFinite else { continue }
+                DispatchQueue.main.async {
+                    self.onPenEvent?(action, flags, x, y, pressure)
+                }
+
             case WireMessage.touchEvent:
                 // Touch event: 1 type + 1 pointerCount + N*(4x+4y) + 4 action.
                 // 1 finger: 14 bytes, 2 fingers: 22 bytes.

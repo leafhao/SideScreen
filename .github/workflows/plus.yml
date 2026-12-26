@@ -1,0 +1,33 @@
+name: SideScreen Plus
+on: [push, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - run: bash gradlew testDebugUnitTest assembleDebug
+        working-directory: AndroidClient
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SideScreen-Plus-Android
+          path: AndroidClient/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+  mac:
+    runs-on: macos-15
+    env:
+      SIDESCREEN_LOCAL: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - run: swift test --package-path MacHost
+      - run: bash scripts/build_local_mac.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SideScreen-Plus-Mac
+          path: build/SideScreen-Plus-mac.zip
+          if-no-files-found: error

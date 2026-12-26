@@ -5,17 +5,29 @@ import CGVirtualDisplayBridge
 
 /// Manages virtual display creation and lifecycle using CGVirtualDisplay API
 class VirtualDisplayManager {
+    private(set) var shared: SharedDesktop?
+    func useMainDesktop() throws {
+        let id = CGMainDisplayID()
+        guard id != kCGNullDirectDisplay, CGDisplayIsActive(id) != 0 else {
+            throw VirtualDisplayError.configurationFailed("No active main display. Use extended mode.")
+        }
+        shared = SharedDesktop(id: id)
+    }
+    var logicalSize: (width: Int, height: Int)? {
+        guard let id = displayID, let mode = CGDisplayCopyDisplayMode(id) else { return nil }
+        return (mode.width, mode.height)
+    }
     private var virtualDisplay: CGVirtualDisplay?
     private var displayDescriptor: CGVirtualDisplayDescriptor?
     private var displaySettings: CGVirtualDisplaySettings?
     private var screenParamsObserver: NSObjectProtocol?
 
     var displayID: CGDirectDisplayID? {
-        return virtualDisplay?.displayID
+        return shared?.id ?? virtualDisplay?.displayID
     }
 
     var isActive: Bool {
-        return virtualDisplay != nil
+        return shared != nil || virtualDisplay != nil
     }
 
     /// Create a virtual display with specified configuration
@@ -262,6 +274,7 @@ class VirtualDisplayManager {
 
     /// Save current display position to UserDefaults
     func saveDisplayPosition() {
+        guard shared == nil else { return }
         guard let position = getDisplayPosition() else { return }
         let defaults = UserDefaults.standard
         defaults.set(Int(position.x), forKey: "SideScreen_positionX")
@@ -272,6 +285,7 @@ class VirtualDisplayManager {
 
     /// Restore saved display position
     func restoreDisplayPosition() {
+        guard shared == nil else { return }
         // Run the main-display safety net on every path, including early
         // returns: WindowServer can re-adopt the virtual display as main from
         // its own remembered arrangement even when we restore nothing (#39).
@@ -370,6 +384,8 @@ class VirtualDisplayManager {
 
     /// Destroy the virtual display
     func destroyDisplay() {
+        shared?.restore()
+        shared = nil
         removeScreenParamsObserver()
         if virtualDisplay != nil {
             virtualDisplay = nil

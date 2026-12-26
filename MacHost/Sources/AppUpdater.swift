@@ -1,5 +1,6 @@
 import Cocoa
 import Combine
+#if canImport(Sparkle)
 import Sparkle
 
 /// Sparkle auto-update, one instance for the whole app. Sparkle checks the
@@ -38,6 +39,15 @@ final class AppUpdater: NSObject, ObservableObject, NSMenuItemValidation {
         canCheckForUpdates
     }
 }
+
+#else
+final class AppUpdater: NSObject, ObservableObject, NSMenuItemValidation {
+    static let shared = AppUpdater()
+    let canCheckForUpdates = false
+    @objc func checkForUpdates(_ sender: Any?) {}
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool { false }
+}
+#endif
 
 enum AppInfo {
     static let version: String =

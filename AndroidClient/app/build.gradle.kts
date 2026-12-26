@@ -45,8 +45,8 @@ android {
         // Separate package so a debug build installs next to the Play Store build
         // (different signing keys would otherwise force an uninstall).
         debug {
-            applicationIdSuffix = ".debug"
-            versionNameSuffix = "-debug"
+            applicationIdSuffix = ".leafhao"
+            versionNameSuffix = "-plus"
         }
         release {
             // R8: shrink + obfuscate. Play flags bundles with <25% obfuscated code
