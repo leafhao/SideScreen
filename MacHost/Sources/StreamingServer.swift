@@ -266,6 +266,34 @@ class StreamingServer {
     private var isReceiving = false
     private var isStopped = false
     private var connectionReady = false
+    var sharedDesktopMode = false
+    private var capturePaused = false
+    private(set) var sessionID = UUID()
+    var isTabletSession: Bool { clientSupportsFrameMetadata || clientIdentity != nil }
+    var currentCodec: StreamCodec { clientIsAvcOnly ? .h264 : .hevc }
+
+    func holdFrames() {
+        networkQueue.async { [weak self] in self?.capturePaused = true }
+    }
+
+    // Keep the existing socket and decoder limits. Re-announce geometry before
+    // allowing a keyframe from the replacement capture into the stream.
+    func captureReady(session: UUID) {
+        networkQueue.async { [weak self] in
+            guard let self, self.sessionID == session, let conn = self.connection, !self.isStopped else { return }
+            self.waitingForSyncFrame = true
+            if self.startupHeld {
+                self.startupHeld = false
+                self.finishProtocolStartup(on: conn)
+            } else if self.connectionReady {
+                self.onCodecNegotiated?(self.currentCodec)
+                self.sendDisplaySize()
+            }
+            self.capturePaused = false
+            self.onKeyframeRequested?(true)
+        }
+    }
+
     private var waitingForSyncFrame = false
     private var clientSupportsFrameMetadata = false
     private var clientIsAvcOnly = false
@@ -380,6 +408,14 @@ class StreamingServer {
     private func handleConnection(_ newConnection: NWConnection) {
         debugLog("New connection incoming...")
 
+        // A checklist probe or a second tablet must not evict the current stream.
+        if connection != nil && isTabletSession {
+            newConnection.cancel()
+            return
+        }
+        sessionID = UUID()
+        capturePaused = false
+        isReceiving = false
         // Clean up old connection properly
         if let oldConnection = connection {
             isReceiving = false
@@ -413,10 +449,12 @@ class StreamingServer {
                 self?.onConnectionReady(newConnection)
             case .failed(let error):
                 debugLog("Connection failed: \(error)")
+                self?.sessionID = UUID()
                 self?.connection = nil
                 self?.onClientDisconnected?()
             case .cancelled:
                 debugLog("Connection cancelled")
+                self?.sessionID = UUID()
                 self?.connection = nil
                 self?.onClientDisconnected?()
             default:
@@ -462,6 +500,15 @@ class StreamingServer {
 
     private func finishProtocolStartup(on conn: NWConnection) {
         guard connection === conn, !isStopped, !connectionReady, !startupHeld else { return }
+
+        // The USB checklist reads one byte without advertising a tablet.
+        // Leave protocol setup available if a real handshake arrives late.
+        if sharedDesktopMode && !isTabletSession {
+            if conn.endpoint.isLoopback {
+                sendDisplaySize()
+            }
+            return
+        }
 
         if !startupPrepared, let prepare = onPrepareForClient {
             startupPrepared = true
@@ -676,7 +723,7 @@ class StreamingServer {
     }
 
     func sendDisplaySize() {
-        guard let connection = connection else { return }
+        guard let connection, displayWidth > 0, displayHeight > 0 else { return }
 
         let transform = rotation + (flipHorizontal ? 1000 : 0) + (flipVertical ? 2000 : 0)
         var data = Data()
@@ -1027,7 +1074,7 @@ class StreamingServer {
     }
 
     func sendFrame(_ data: Data, timestamp: UInt64, isKeyframe: Bool = false) {
-        guard let connection = connection, !isStopped, connectionReady else { return }
+        guard let connection = connection, !isStopped, connectionReady, !capturePaused else { return }
 
         // With short-GOP encoding, a fresh client must start on a keyframe —
         // sending P-frames before the first IDR would feed garbage to its decoder.
@@ -1045,6 +1092,7 @@ class StreamingServer {
         frameQueue.async { [weak self] in
             guard let self = self else { return }
 
+            guard !self.capturePaused, self.connection === connection else { return }
             let packet = self.makeFramePacket(data, timestamp: timestamp, isKeyframe: isKeyframe)
 
             connection.send(content: packet, completion: .contentProcessed { error in

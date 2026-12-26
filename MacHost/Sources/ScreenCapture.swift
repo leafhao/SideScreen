@@ -284,6 +284,7 @@ class ScreenCapture {
         }
 
         for attempt in 1...5 {
+            try Task.checkCancellation()
             let content: SCShareableContent
             do {
                 content = try await getShareableContentWithTimeout(seconds: 10)
@@ -296,6 +297,7 @@ class ScreenCapture {
                 throw error
             }
 
+            try Task.checkCancellation()
             debugLog("SCShareableContent returned \(content.displays.count) displays: \(content.displays.map { $0.displayID })")
 
             if let virtualDisplay = content.displays.first(where: { $0.displayID == virtualDisplayID }) {
@@ -335,6 +337,7 @@ class ScreenCapture {
         let delegate = StreamDelegate()
         delegate.onStreamError = { [weak self] _ in
             guard let self = self else { return }
+            guard self.isStreaming else { return }
             debugLog("StreamDelegate error callback — attempting fallback")
             let alreadyActive = self.stateLock.withLock { $0.fallbackActive }
             if !alreadyActive {
@@ -465,7 +468,9 @@ class ScreenCapture {
 
         Task {
             do {
+                guard isStreaming else { return }
                 try await stream?.startCapture()
+                guard isStreaming else { try? await stream?.stopCapture(); return }
                 debugLog("SCStream capture started — starting frame flow monitor (3s interval, 5s timeout)")
                 startFrameMonitor()
             } catch {
@@ -646,7 +651,15 @@ class ScreenCapture {
 
     // MARK: - CGDisplayStream fallback
 
+    var onCaptureLost: (() -> Void)?
+
     private func attemptFallbackCapture() {
+        guard isStreaming else { return }
+        if let id = virtualDisplayID, let onCaptureLost,
+           CGDisplayIsActive(id) == 0 || CGDisplayCopyDisplayMode(id) == nil {
+            onCaptureLost()
+            return
+        }
         guard let displayID = virtualDisplayID else {
             debugLog("Fallback skipped — no displayID")
             return
@@ -718,6 +731,7 @@ class ScreenCapture {
         ) else {
             debugLog("Failed to create CGDisplayStream — fallback unavailable")
             stateLock.withLock { $0.fallbackActive = false }
+            onCaptureLost?()
             return
         }
 
@@ -729,6 +743,7 @@ class ScreenCapture {
         } else {
             debugLog("CGDisplayStream.start() failed: \(startResult)")
             stateLock.withLock { $0.fallbackActive = false }
+            onCaptureLost?()
         }
     }
 
@@ -797,6 +812,7 @@ class ScreenCapture {
         isStreaming = false
         streamGeneration &+= 1
 
+        encoder?.onEncodedFrame = nil
         // Cancel frame flow monitor
         stopFrameMonitor()
 

@@ -177,6 +177,74 @@ final class StreamingServerProfileHoldTests: XCTestCase {
         XCTAssertEqual(first.byte, 1, "display config once resumed")
     }
 
+    func testProbeCannotReplaceTabletDuringScreenRecovery() async throws {
+        let server = StreamingServer(port: 0)
+        defer { server.stop() }
+        let waiting = expectation(description: "capture pending")
+        server.onPrepareForClient = { _, _ in waiting.fulfill(); return false }
+        try await server.start()
+        let tablet = try await connect(to: server)
+        defer { tablet.cancel() }
+        tablet.send(content: Data([8]), completion: .idempotent)
+        await fulfillment(of: [waiting], timeout: 2)
+        let token = server.sessionID
+        let probe = try await connect(to: server)
+        defer { probe.cancel() }
+        let rejected = expectation(description: "second connection closed")
+        probe.receive(minimumIncompleteLength: 1, maximumLength: 64) { data, _, eof, error in
+            XCTAssertTrue(eof || error != nil)
+            XCTAssertNil(data)
+            rejected.fulfill()
+        }
+        await fulfillment(of: [rejected], timeout: 2)
+        XCTAssertEqual(token, server.sessionID)
+        server.setDisplaySize(width: 2624, height: 1696)
+        let first = expectation(description: "tablet receives two valid mode changes")
+        tablet.receive(minimumIncompleteLength: 26, maximumLength: 26) { data, _, _, _ in
+            let bytes = Array(data ?? Data())
+            XCTAssertEqual(Array(bytes.prefix(9)), [1,0,0,10,64,0,0,6,160])
+            XCTAssertEqual(Array(bytes.dropFirst(13).prefix(9)), [1,0,0,15,0,0,0,8,112])
+            first.fulfill()
+        }
+        let ready = expectation(description: "initial mode committed")
+        server.onKeyframeRequested = { _ in ready.fulfill() }
+        server.captureReady(session: token)
+        await fulfillment(of: [ready], timeout: 2)
+        server.holdFrames()
+        server.onKeyframeRequested = nil
+        server.setDisplaySize(width: 0, height: 0)
+        server.sendDisplaySize()
+        server.setDisplaySize(width: 3840, height: 2160)
+        server.captureReady(session: token)
+        await fulfillment(of: [first], timeout: 2)
+    }
+
+    func testChecklistAndStaleRecoveryDoNotStartNextSession() async throws {
+        let server = StreamingServer(port: 0)
+        server.sharedDesktopMode = true
+        defer { server.stop() }
+        let waiting = expectation(description: "only the real tablet requests capture")
+        server.onPrepareForClient = { _, _ in waiting.fulfill(); return false }
+        try await server.start()
+        let probe = try await connect(to: server)
+        let response = FirstByte(from: probe, self)
+        await fulfillment(of: [response.arrived], timeout: 2)
+        XCTAssertEqual(response.byte, 1)
+        let stale = server.sessionID
+        probe.cancel()
+        let tablet = try await connect(to: server)
+        defer { tablet.cancel() }
+        tablet.send(content: Data([8]), completion: .idempotent)
+        await fulfillment(of: [waiting], timeout: 2)
+        let first = FirstByte(from: tablet, self)
+        server.captureReady(session: stale)
+        try await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertNil(first.byte)
+        server.captureReady(session: server.sessionID)
+        await fulfillment(of: [first.arrived], timeout: 2)
+        XCTAssertEqual(first.byte, 1)
+    }
+
     func testLegacyUSBClientIsNotHeld() async throws {
         let server = StreamingServer(port: 0)
         defer { server.stop() }

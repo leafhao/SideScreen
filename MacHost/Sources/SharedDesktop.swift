@@ -61,3 +61,18 @@ final class SharedDesktop {
         self.applied = nil
     }
 }
+
+struct MainScreenState: Equatable {
+    let id: CGDirectDisplayID
+    let width: Int
+    let height: Int
+    let mode: Int32
+
+    static var current: Self? {
+        let id = CGMainDisplayID()
+        guard id != kCGNullDirectDisplay, CGDisplayIsActive(id) != 0,
+              let mode = CGDisplayCopyDisplayMode(id), mode.width > 0, mode.height > 0,
+              mode.pixelWidth > 0, mode.pixelHeight > 0 else { return nil }
+        return Self(id: id, width: mode.width, height: mode.height, mode: mode.ioDisplayModeID)
+    }
+}

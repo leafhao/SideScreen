@@ -120,7 +120,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // Declarative auto-start (no Mac interaction): start the server in the
         // chosen Startup mode if enabled. No blocking permission modal here —
         // it cannot be acted on when the Mac is headless.
-        if settings.autoStartStreamingOnLaunch {
+        if settings.autoStartStreamingOnLaunch || CommandLine.arguments.contains("--start-streaming") {
             settings.connectionMode = settings.startupMode
             Task {
                 await self.checkPermissions()
@@ -554,6 +554,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    @MainActor
     func startServer() async {
         let canStart = await MainActor.run { () -> Bool in
             guard !isStartingServer, !settings.isRunning else { return false }
@@ -570,7 +571,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         debugLog("🚀 startServer() invoked. Check permission: \(settings.hasScreenRecordingPermission)")
         guard settings.hasScreenRecordingPermission else {
             debugLog("❌ startServer aborted: Missing Screen Recording permission")
-            await showPermissionAlert()
+            showPermissionAlert()
             return
         }
 
@@ -578,14 +579,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             // Create virtual display and run ADB setup in parallel
             let manager = VirtualDisplayManager()
             virtualDisplayManager = manager
-            if settings.sharedDesktop {
-                try manager.useMainDesktop()
-            } else {
+            if !settings.sharedDesktop {
                 try createVirtualDisplay(on: manager)
             }
 
             await MainActor.run {
-                settings.displayCreated = true
+                settings.displayCreated = !settings.sharedDesktop || MainScreenState.current != nil
             }
 
             // Run ADB setup (USB only) and display init wait in parallel.
@@ -599,8 +598,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 group.addTask { try? await Task.sleep(nanoseconds: 500_000_000) }
             }
 
-            manager.restoreDisplayPosition()
-            screenCapture = try await makeCapture(for: manager)
+            if !settings.sharedDesktop {
+                manager.restoreDisplayPosition()
+                screenCapture = try await makeCapture(for: manager)
+            }
 
             // Setup server
             streamingServer = StreamingServer(port: settings.port)
@@ -619,13 +620,22 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
             configureDisplayGeometry(on: streamingServer, for: manager)
-            streamingServer?.onPrepareForClient = { [weak self] key, name in
-                guard let self = self, let key = key else { return true }
-                Task { @MainActor in await self.prepareProfile(key: key, name: name) }
+            let sharing = settings.sharedDesktop
+            streamingServer?.sharedDesktopMode = sharing
+            streamingServer?.onPrepareForClient = { [weak self, weak server = streamingServer] key, name in
+                guard let self, let server else { return true }
+                if sharing && !server.isTabletSession { return true }
+                guard let key = key ?? (sharing ? "shared:legacy" : nil) else { return true }
+                let token = server.sessionID
+                Task { @MainActor in
+                    guard self.streamingServer === server, token == server.sessionID else { return }
+                    await self.prepareProfile(key: key, name: name)
+                }
                 return false
             }
             streamingServer?.onClientConnected = { [weak self] in
                 guard let self = self else { return }
+                if sharing && self.streamingServer?.isTabletSession != true { return }
                 self.screenCapture?.requestKeyframeOrReplayCachedFrame(force: true)
                 Task { @MainActor in
                     self.settings.clientConnected = true
@@ -658,7 +668,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 Task { @MainActor in
                     guard self.streamingServer === server else { return }
                     self.settings.clientConnected = false
-                    self.virtualDisplayManager?.shared?.restore()
+                    if sharing { self.endSharedCapture() }
                     self.closeActiveProfile()
                     // Final lastConnected snapshot at the disconnect moment, then
                     // freeze (currentWirelessDevice = nil stops the rolling update
@@ -704,7 +714,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 )
             }
             try await server.start()
-            startStreaming(to: server)
+            if sharing {
+                observeMainDesktop()
+                debugLog("Shared desktop listener ready on port \(settings.port)")
+            } else {
+                startStreaming(to: server)
+            }
 
             await MainActor.run {
                 settings.isRunning = true
@@ -766,6 +781,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 self.settings.captureMethod = method
             }
         }
+        if settings.sharedDesktop {
+            capture.onCaptureLost = { [weak self, weak capture] in
+                Task { @MainActor in
+                    guard let self, let capture, self.screenCapture === capture else { return }
+                    self.boundScreen = nil
+                    self.refreshSharedCapture()
+                }
+            }
+        }
         lastAppliedRefreshRate = settings.effectiveRefreshRate
         try await capture.setupForVirtualDisplay(displayID, refreshRate: settings.effectiveRefreshRate)
         return capture
@@ -793,6 +817,90 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         )
     }
 
+    private var desktopObserver: AnyCancellable?
+    private var recovery: Task<Void, Never>?
+    private var sharedSession: UUID?
+    private var boundScreen: MainScreenState?
+
+    @MainActor
+    private func observeMainDesktop() {
+        desktopObserver = NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.refreshSharedCapture() }
+    }
+
+    @MainActor
+    private func endSharedCapture() {
+        recovery?.cancel()
+        recovery = nil
+        sharedSession = nil
+        boundScreen = nil
+        screenCapture?.stopStreaming()
+        screenCapture = nil
+        virtualDisplayManager?.releaseMainDesktop()
+    }
+
+    @MainActor
+    private func refreshSharedCapture(immediate: Bool = false) {
+        guard settings.sharedDesktop, let server = streamingServer, let manager = virtualDisplayManager else { return }
+        let screen = MainScreenState.current
+        settings.displayCreated = screen != nil
+        guard let token = sharedSession, server.sessionID == token else { return }
+        if !immediate, screen != nil, screen == boundScreen { return }
+        recovery?.cancel()
+        server.holdFrames()
+        screenCapture?.stopStreaming()
+        screenCapture = nil
+        boundScreen = nil
+        recovery = Task { @MainActor [weak self] in
+            if !immediate { try? await Task.sleep(nanoseconds: 150_000_000) }
+            var delay: UInt64 = 300_000_000
+            while let self, !Task.isCancelled, self.streamingServer === server,
+                  self.sharedSession == token, server.sessionID == token {
+                do {
+                    guard let current = MainScreenState.current else {
+                        self.settings.displayCreated = false
+                        throw VirtualDisplayError.configurationFailed("Waiting for main desktop")
+                    }
+                    let changed = manager.shared?.id != current.id
+                    try manager.useMainDesktop()
+                    if changed {
+                        let size = self.settings.resolutionSize
+                        let target = self.settings.autoFitTablet ? server.tabletPanel?.tabletTarget : nil
+                        manager.shared?.adapt(width: target?.width ?? size.width, height: target?.height ?? size.height)
+                    }
+                    guard let expected = MainScreenState.current, manager.displayID == expected.id else {
+                        throw VirtualDisplayError.configurationFailed("Main desktop changed during setup")
+                    }
+                    let capture = try await self.makeCapture(for: manager)
+                    guard !Task.isCancelled, server.sessionID == token, self.streamingServer === server else {
+                        capture.stopStreaming()
+                        return
+                    }
+                    guard expected == MainScreenState.current else {
+                        capture.stopStreaming()
+                        continue
+                    }
+                    capture.negotiate(codec: server.currentCodec, clientLimit: server.clientDecodeLimits,
+                                      clientLimitTable: server.clientDecodeLimitTable)
+                    self.boundScreen = expected
+                    self.screenCapture = capture
+                    self.settings.displayCreated = true
+                    self.configureDisplayGeometry(on: server, for: manager)
+                    self.startStreaming(to: server)
+                    server.captureReady(session: token)
+                    debugLog("Shared capture attached to display \(expected.id) at \(expected.width)x\(expected.height)")
+                    return
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    debugLog("Shared capture waiting, listener retained: \(error.localizedDescription)")
+                    try? await Task.sleep(nanoseconds: delay)
+                    delay = min(delay * 2, 5_000_000_000)
+                }
+            }
+        }
+    }
+
     // MARK: - Per-tablet profiles
 
     /// A tablet identified itself and its stream is held until this returns
@@ -805,7 +913,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     @MainActor
     private func prepareProfile(key: String, name: String) async {
         guard let server = streamingServer else { return }
-        defer { server.resumeProtocolStartup() }
+        let sharing = settings.sharedDesktop
+        defer { if !sharing { server.resumeProtocolStartup() } }
 
         // Flush whatever the current settings belong to (the last tablet, or
         // one that never disconnected cleanly) before they are replaced.
@@ -818,18 +927,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         activeProfileKey = key
         deviceProfileStore.save(DeviceProfile(id: key, name: displayName, lastConnected: Date(), settings: stored?.settings ?? current))
 
-        if let manager = virtualDisplayManager, let shared = manager.shared {
+        if sharing {
             isSwitchingProfile = true
             defer { isSwitchingProfile = false }
             if let target = stored?.settings, target != current { settings.apply(target) }
-            let size = settings.resolutionSize
-            let target = settings.autoFitTablet ? server.tabletPanel?.tabletTarget : nil
-            shared.adapt(width: target?.width ?? size.width, height: target?.height ?? size.height)
-            do { try await rebuildDisplay(for: server) }
-            catch {
-                debugLog("Shared capture failed: \(error)")
-                if streamingServer === server { stopServer() }
-            }
+            sharedSession = server.sessionID
+            refreshSharedCapture(immediate: true)
             return
         }
         guard let target = stored?.settings, target != current else {
@@ -931,6 +1034,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func tearDownServerResources(saveDisplayPosition: Bool) {
+        desktopObserver?.cancel()
+        desktopObserver = nil
+        recovery?.cancel()
+        recovery = nil
+        sharedSession = nil
+        boundScreen = nil
         if saveDisplayPosition {
             virtualDisplayManager?.saveDisplayPosition()
         }

@@ -6,11 +6,17 @@ import CGVirtualDisplayBridge
 /// Manages virtual display creation and lifecycle using CGVirtualDisplay API
 class VirtualDisplayManager {
     private(set) var shared: SharedDesktop?
+    func releaseMainDesktop() {
+        shared?.restore()
+        shared = nil
+    }
     func useMainDesktop() throws {
         let id = CGMainDisplayID()
         guard id != kCGNullDirectDisplay, CGDisplayIsActive(id) != 0 else {
             throw VirtualDisplayError.configurationFailed("No active main display. Use extended mode.")
         }
+        if shared?.id == id { return }
+        releaseMainDesktop()
         shared = SharedDesktop(id: id)
     }
     var logicalSize: (width: Int, height: Int)? {
