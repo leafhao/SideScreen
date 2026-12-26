@@ -134,9 +134,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if !flag {
-            showSettings()
-        }
+        showSettings()
         return true
     }
 
@@ -341,29 +339,36 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func setupMenuBar() {
-        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-
-        if let button = statusItem?.button {
-            button.toolTip = "SideScreen Plus"
-            button.image = NSImage(systemSymbolName: "display.2", accessibilityDescription: "SideScreen Plus")
-            if button.image == nil { button.title = "SideScreen Plus" }
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        statusItem = item
+        item.autosaveName = "SideScreenPlusMain"
+        item.isVisible = true
+        if let button = item.button {
+            button.toolTip = "SideScreen Plus · 设置与串流"
+            button.setAccessibilityLabel("SideScreen Plus")
+            button.image = NSImage(systemSymbolName: "display", accessibilityDescription: nil)
+            button.imagePosition = button.image == nil ? .noImage : .imageLeading
+            button.title = "SS+"
+            button.font = .systemFont(ofSize: 12, weight: .semibold)
+            button.isEnabled = true
         }
-
-        // Items are rebuilt on every open (menuNeedsUpdate) so the menu always
-        // reflects live server/connection state.
-        let menu = NSMenu()
+        let menu = NSMenu(title: "SideScreen Plus")
         menu.delegate = self
         menu.autoenablesItems = false
-        statusItem?.menu = menu
+        menuNeedsUpdate(menu)
+        item.menu = menu
 
-        // Dim the menu bar icon while the server is stopped — at-a-glance
-        // state without opening the menu.
-        settings.$isRunning
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] running in
-                self?.statusItem?.button?.appearsDisabled = !running
+        // A one-time preview for checking the actual menu anchor after an upgrade.
+        if CommandLine.arguments.contains("--show-menu") {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                self?.statusItem?.button?.performClick(nil)
             }
-            .store(in: &cancellables)
+        }
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        guard menu === statusItem?.menu, let button = statusItem?.button else { return }
+        debugLog("Menu opened: \(button.title), width=\(button.bounds.width), items=\(menu.numberOfItems), anchor=\(String(describing: button.window?.frame))")
     }
 
     @objc private func toggleServerFromMenu() {
@@ -1635,7 +1640,7 @@ extension AppDelegate: NSMenuDelegate {
 
         // Start / Stop
         let toggle = NSMenuItem(
-            title: settings.isRunning ? "Stop Streaming" : "Start Streaming",
+            title: settings.isRunning ? "停止串流" : "开始串流",
             action: #selector(toggleServerFromMenu),
             keyEquivalent: "t"
         )
@@ -1653,22 +1658,22 @@ extension AppDelegate: NSMenuDelegate {
         usb.target = self
         usb.state = settings.connectionMode == .usb ? .on : .off
         modeMenu.addItem(usb)
-        let wireless = NSMenuItem(title: "Wireless", action: #selector(selectWirelessMode), keyEquivalent: "")
+        let wireless = NSMenuItem(title: "无线", action: #selector(selectWirelessMode), keyEquivalent: "")
         wireless.target = self
         wireless.state = settings.connectionMode == .wireless ? .on : .off
         modeMenu.addItem(wireless)
-        let modeItem = NSMenuItem(title: "Connection Mode", action: nil, keyEquivalent: "")
+        let modeItem = NSMenuItem(title: "连接方式", action: nil, keyEquivalent: "")
         modeItem.submenu = modeMenu
         menu.addItem(modeItem)
 
         menu.addItem(.separator())
 
-        let settingsItem = NSMenuItem(title: "Settings…", action: #selector(showSettings), keyEquivalent: "s")
+        let settingsItem = NSMenuItem(title: "SideScreen Plus 设置…", action: #selector(showSettings), keyEquivalent: "s")
         settingsItem.target = self
         menu.addItem(settingsItem)
 
         menu.addItem(.separator())
-        let quit = NSMenuItem(title: "Quit SideScreen Plus", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        let quit = NSMenuItem(title: "退出 SideScreen Plus", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         quit.target = NSApp
         menu.addItem(quit)
     }
