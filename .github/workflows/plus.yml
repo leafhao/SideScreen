@@ -1,5 +1,8 @@
 name: SideScreen Plus
 on: [push, workflow_dispatch]
+concurrency:
+  group: plus-${{ github.ref }}
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:

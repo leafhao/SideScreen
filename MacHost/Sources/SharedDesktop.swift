@@ -5,6 +5,12 @@ struct DesktopSize: Equatable {
     let width: Int
     let height: Int
 
+    var tabletTarget: DesktopSize? {
+        guard (800...8192).contains(width), (480...8192).contains(height) else { return nil }
+        let divisor = width >= 2400 && height >= 1440 ? 2 : 1
+        return DesktopSize(width: width / divisor, height: height / divisor)
+    }
+
     // Never stretch the desktop. Prefer the saved size, then a similar
     // aspect and readable workspace. Avoid dropping Retina for a small gain.
     func score(for target: DesktopSize) -> Double? {

@@ -183,6 +183,7 @@ class StreamingServer {
     var onGesture: ((Int, Int) -> Void)?
     var onPenEvent: ((Int, Int, Float, Float, Float) -> Void)?
     var inputFeatures: UInt8 = 0
+    private(set) var tabletPanel: DesktopSize?
     private var enhancedInput = false
     var onClientConnected: (() -> Void)?
     var onClientDisconnected: (() -> Void)?
@@ -393,6 +394,7 @@ class StreamingServer {
         clientDecodeLimits = nil
         clientDecodeLimitTable = nil
         clientSupportsDesktopGeometry = false
+        tabletPanel = nil
         enhancedInput = false
         clientIdentity = nil
         handshakeDeviceName = nil
@@ -745,6 +747,13 @@ class StreamingServer {
     private func processInputBuffer(connection: NWConnection) {
         while let msgType = inputBuffer.first {
             switch msgType {
+            case 239:
+                guard inputBuffer.count >= 9 else { return }
+                let payload = (1...8).map { inputByte(at: $0) }
+                consumeInputBytes(9)
+                guard !startupPrepared, payload.allSatisfy({ (128...143).contains($0) }) else { continue }
+                let value = payload.reduce(0) { ($0 << 4) | Int($1 & 15) }
+                tabletPanel = DesktopSize(width: value >> 16, height: value & 65535)
             case ProtocolFeatures.hello:
                 consumeInputBytes(1)
                 guard !enhancedInput else { continue }

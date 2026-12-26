@@ -477,6 +477,7 @@ class StreamClient(
 
     private fun advertiseDesktopGeometrySupport() {
         outputStream?.let { out ->
+            panel?.let { out.write(ProtocolFeatures.panel(it.width, it.height)) }
             out.writeByte(ProtocolFeatures.HELLO)
             out.writeByte(MESSAGE_CLIENT_SUPPORTS_DESKTOP_GEOMETRY)
             out.flush()

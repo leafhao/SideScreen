@@ -232,7 +232,7 @@ struct SettingsView: View {
                     }
                     Spacer(minLength: 0)
                 }
-                Text("Turn your tablet into a second display")
+                Text("SideScreen Plus · Share or extend your desktop")
                     .font(.system(size: 11, weight: .medium))
                     .foregroundColor(.secondary)
                     .lineLimit(1)
@@ -343,10 +343,10 @@ struct SettingsView: View {
         // Status
         FrostedGroupBox(title: "Status", icon: "checkmark.circle") {
             VStack(alignment: .leading, spacing: 12) {
-                StatusRow(title: "Virtual Display",
+                StatusRow(title: settings.sharedDesktop ? "Main Desktop" : "Virtual Display",
                           status: settings.displayCreated ? "Active" : "Inactive",
                           color: settings.displayCreated ? .green : .secondary,
-                          hint: "The macOS virtual display we render into. Created when you click Start; the tablet streams its pixels.")
+                          hint: settings.sharedDesktop ? "Shares the main desktop without adding a display." : "Creates an extended display when you start.")
                 StatusRow(title: "Client Connected",
                           status: settings.clientConnected ? "Yes" : "No",
                           color: settings.clientConnected ? .green : .secondary,
@@ -592,7 +592,8 @@ struct SettingsView: View {
                 Toggle("Share main desktop / 共用主屏", isOn: $settings.sharedDesktop)
                     .disabled(settings.isRunning)
                 if settings.sharedDesktop {
-                    Text("平板连接时尝试匹配下方尺寸，断开后恢复。无合适模式时保留原尺寸。停止服务后可改用扩展屏。")
+                    Toggle("按平板屏幕自动匹配", isOn: $settings.autoFitTablet)
+                    Text("连接时按平板比例选择系统可用尺寸，断开后恢复。关闭自动匹配后优先使用下方尺寸。停止服务后可改用扩展屏。")
                         .font(.caption)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -1732,6 +1733,9 @@ class DisplaySettings: ObservableObject {
     private let defaults = UserDefaults.standard
     private let keyPrefix = "SideScreen_"
 
+    @Published var autoFitTablet: Bool {
+        didSet { save("autoFitTablet", autoFitTablet) }
+    }
     @Published var sharedDesktop: Bool {
         didSet { save("sharedDesktop", sharedDesktop) }
     }
@@ -1829,6 +1833,7 @@ class DisplaySettings: ObservableObject {
     var onToggleServer: (() -> Void)?
 
     init() {
+        autoFitTablet = defaults.object(forKey: keyPrefix + "autoFitTablet") as? Bool ?? true
         sharedDesktop = defaults.object(forKey: keyPrefix + "sharedDesktop") as? Bool ?? true
         self.resolution = defaults.string(forKey: keyPrefix + "resolution") ?? "1524x1016"
         self.refreshRate = defaults.object(forKey: keyPrefix + "refreshRate") as? Int ?? 60  // Default: 60 — balanced for most tablets. 120 may saturate high-res panel pipelines.

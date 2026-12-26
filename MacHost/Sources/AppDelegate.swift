@@ -289,6 +289,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             .removeDuplicates()
             .sink { [weak self] resolution in
                 guard let self = self, !self.isSwitchingProfile else { return }
+                guard !self.settings.sharedDesktop else { return }
                 self.restartRunningServer(reason: "Resolution changed to \(resolution)")
             }
             .store(in: &cancellables)
@@ -822,7 +823,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             defer { isSwitchingProfile = false }
             if let target = stored?.settings, target != current { settings.apply(target) }
             let size = settings.resolutionSize
-            shared.adapt(width: size.width, height: size.height)
+            let target = settings.autoFitTablet ? server.tabletPanel?.tabletTarget : nil
+            shared.adapt(width: target?.width ?? size.width, height: target?.height ?? size.height)
             do { try await rebuildDisplay(for: server) }
             catch {
                 debugLog("Shared capture failed: \(error)")
