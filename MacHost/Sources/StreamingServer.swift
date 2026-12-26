@@ -382,7 +382,9 @@ class StreamingServer {
         // Clean up old connection properly
         if let oldConnection = connection {
             isReceiving = false
+            oldConnection.stateUpdateHandler = nil
             oldConnection.cancel()
+            onClientDisconnected?()
         }
 
         connectionReady = false
@@ -401,16 +403,19 @@ class StreamingServer {
         connection = newConnection
         droppedFrames = 0
 
-        connection?.stateUpdateHandler = { [weak self] state in
+        connection?.stateUpdateHandler = { [weak self, weak newConnection] state in
+            guard let newConnection, self?.connection === newConnection else { return }
             debugLog("Connection state: \(state)")
             switch state {
             case .ready:
                 self?.onConnectionReady(newConnection)
             case .failed(let error):
                 debugLog("Connection failed: \(error)")
+                self?.connection = nil
                 self?.onClientDisconnected?()
             case .cancelled:
                 debugLog("Connection cancelled")
+                self?.connection = nil
                 self?.onClientDisconnected?()
             default:
                 break
@@ -717,11 +722,12 @@ class StreamingServer {
         }
 
         connection.receive(minimumIncompleteLength: 1, maximumLength: 256) { [weak self] data, _, isComplete, error in
-            guard let self = self, self.isReceiving, !self.isStopped else { return }
+            guard let self = self, self.connection === connection, self.isReceiving, !self.isStopped else { return }
 
             if error != nil || isComplete {
                 self.isReceiving = false
                 self.inputBuffer.removeAll(keepingCapacity: true)
+                connection.cancel()
                 return
             }
 

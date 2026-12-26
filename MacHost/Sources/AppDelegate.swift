@@ -652,9 +652,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.screenCapture?.requestKeyframeOrReplayCachedFrame(force: force)
             }
 
-            streamingServer?.onClientDisconnected = { [weak self] in
-                guard let self = self else { return }
+            streamingServer?.onClientDisconnected = { [weak self, weak server = streamingServer] in
+                guard let self, let server else { return }
                 Task { @MainActor in
+                    guard self.streamingServer === server else { return }
                     self.settings.clientConnected = false
                     self.virtualDisplayManager?.shared?.restore()
                     self.closeActiveProfile()
